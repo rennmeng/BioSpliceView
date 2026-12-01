@@ -4,7 +4,13 @@
 
 Index structure:
   gene_idx   {canonical_gene: {transcript_id: [(cds_start_0, cds_end_0, frame), ...]}}
+             CDS chains always include the start and stop codons: the GTF
+             start_codon/stop_codon features are unioned into the CDS chain,
+             which is a no-op for annotations that already contain them
+             (NCBI) and repairs Ensembl/GENCODE/UCSC chains that exclude the
+             stop codon.
   gene_exons {canonical_gene: {transcript_id: [(exon_start_0, exon_end_0), ...]}}
+  gene_chr   {canonical_gene: chrom}   # chromosome of the gene's first-seen feature
   tid_strand {transcript_id: strand}
   alias_map  {alias(gene_name/gene_id/gene): canonical_gene}
   longest_tx_per_gene {canonical_gene: (transcript_id, cds_length)}
@@ -12,7 +18,12 @@ Index structure:
 """
 
 # Bump when the cached tuple layout changes so stale caches are never loaded
-_INDEX_FORMAT_VERSION = 2
+# v3: start_codon/stop_codon features are merged into the CDS chain
+# v4: gene_chr {canonical_gene: chrom} added for coordinate-aware gene fallback
+# v5: canonical gene name resolved per TRANSCRIPT (first feature line wins),
+#     so CDS/exon lines of one transcript always land under the same gene even
+#     when their attribute coverage differs (e.g. gene_name only on exon lines)
+_INDEX_FORMAT_VERSION = 5
 
 import gzip
 import hashlib
@@ -58,7 +69,7 @@ def build_gtf_index_with_cache(gtf_file: str, cache_dir: str = None):
             logger.info(f"Loading cached GTF index ({file_size/1024/1024:.1f} MB) ...")
             try:
                 with open(cache_file, 'rb') as f:
-                    gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype = pickle.load(f)
+                    gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr = pickle.load(f)
 
                 if not gene_idx or len(gene_idx) == 0:
                     raise ValueError("Loaded empty gene index")
@@ -68,7 +79,7 @@ def build_gtf_index_with_cache(gtf_file: str, cache_dir: str = None):
                 logger.info(f"✓ GTF index: {len(gene_idx):,} genes · {total_tx:,} transcripts · "
                             f"{total_exons:,} exons (from cache)")
 
-                return gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype
+                return gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr
             except (pickle.UnpicklingError, EOFError, ValueError, KeyError, AttributeError) as e:
                 logger.warning(f"❌ Cache load failed: {e}, rebuilding...")
                 try:
@@ -87,18 +98,18 @@ def build_gtf_index_with_cache(gtf_file: str, cache_dir: str = None):
 
     logger.info("Building GTF index (this may take a while) ...")
     start_time = datetime.now()
-    gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype = build_gtf_index(gtf_file)
+    gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr = build_gtf_index(gtf_file)
     elapsed = (datetime.now() - start_time).total_seconds()
     logger.info(f"GTF index built in {elapsed:.1f}s")
 
     if not gene_idx or len(gene_idx) == 0:
         logger.error("Failed to build GTF index: empty result")
-        return gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype
+        return gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr
 
     try:
         logger.debug(f"Saving GTF index to cache: {cache_file}")
         with open(temp_cache_file, 'wb') as f:
-            pickle.dump((gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype), f,
+            pickle.dump((gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr), f,
                         protocol=pickle.HIGHEST_PROTOCOL)
 
         test_size = os.path.getsize(temp_cache_file)
@@ -120,11 +131,43 @@ def build_gtf_index_with_cache(gtf_file: str, cache_dir: str = None):
             except Exception as cleanup_err:
                 logger.warning(f"Failed to remove temporary file: {cleanup_err}")
 
-    return gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype
+    return gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr
 
 
 def _default_gene_dict():
     return defaultdict(list)
+
+
+def _union_codons_into_cds(cds_segs, codon_segs, exon_segs):
+    """Union (start|stop)_codon intervals into the CDS chain so every CDS
+    contains the start and stop codons regardless of GTF flavor: Ensembl /
+    GENCODE / UCSC annotate the stop codon as a separate feature that is NOT
+    part of CDS, while NCBI RefSeq already includes it (the union is then a
+    no-op). Codon spans are clipped to the transcript's exon chain first,
+    because some GTFs emit a single genomic 3-nt span even when the codon
+    straddles a splice junction. Returns merged (start, end, frame) segments
+    sorted by start; a merged segment keeps the frame of the CDS it extends."""
+    if not cds_segs:
+        return sorted(cds_segs)
+    pieces = []
+    for s, e in codon_segs:
+        if exon_segs:
+            for es, ee in sorted(exon_segs):
+                os_, oe = max(s, es), min(e, ee)
+                if os_ < oe:
+                    pieces.append((os_, oe))
+        else:
+            pieces.append((s, e))
+    intervals = [(s, e, fr) for s, e, fr in cds_segs] + [(s, e, None) for s, e in pieces]
+    intervals.sort(key=lambda x: (x[0], x[1]))
+    merged = []
+    for s, e, fr in intervals:
+        if merged and s <= merged[-1][1]:  # overlaps or touches
+            ps, pe, pfr = merged[-1]
+            merged[-1] = (ps, max(pe, e), pfr if pfr is not None else fr)
+        else:
+            merged.append((s, e, fr))
+    return [(s, e, fr if fr is not None else 0) for s, e, fr in merged]
 
 
 def build_gtf_index(gtf_file: str):
@@ -133,11 +176,14 @@ def build_gtf_index(gtf_file: str):
     tid_strand = {}
     tid_biotype = {}
     alias_map = {}
+    gene_chr = {}  # canonical_gene -> chromosome of its first-seen feature
     tx_cds_len = defaultdict(int)
+    codons_by_tid = defaultdict(list)  # transcript_id -> [(start_0, end_0), ...]
+    tid_canonical = {}  # transcript_id -> canonical gene (first feature line wins)
 
     if not gtf_file or not os.path.exists(gtf_file):
         logger.error(f"GTF file not found: {gtf_file}")
-        return {}, {}, {}, {}, {}, {}
+        return {}, {}, {}, {}, {}, {}, {}
 
     logger.debug(f"Parsing GTF: {gtf_file}")
     opener = gzip.open if str(gtf_file).endswith('.gz') else open
@@ -163,6 +209,14 @@ def build_gtf_index(gtf_file: str):
             canonical = gene_name or gene_alt or gene_id
             if not tid or not canonical:
                 continue
+            # 按转录本统一 canonical：同一 transcript 的各特征行属性覆盖可能不一致
+            # （如 gene_name 只出现在 exon 行而 CDS 行只有 gene_id）。若按行解析，
+            # CDS 与 exon 会被挂到不同基因键下，编码基因会被误判为 NON_CODING_RNA。
+            if tid not in tid_canonical:
+                tid_canonical[tid] = canonical
+            canonical = tid_canonical[tid]
+            if canonical not in gene_chr:
+                gene_chr[canonical] = p[0]
 
             if ft in ('transcript', 'exon', 'CDS', 'stop_codon', 'start_codon', 'UTR'):
                 bt = attrs.get('transcript_type', attrs.get('transcript_biotype', ''))
@@ -186,6 +240,8 @@ def build_gtf_index(gtf_file: str):
                 gene_idx[canonical][tid].append((start_0, end_0, frame))
                 tx_cds_len[tid] += (end_0 - start_0)
                 cds_count += 1
+            elif ft in ('start_codon', 'stop_codon'):
+                codons_by_tid[tid].append((start_0, end_0))
             elif ft == 'exon':
                 gene_exons[canonical][tid].append((start_0, end_0))
                 exon_count += 1
@@ -201,6 +257,27 @@ def build_gtf_index(gtf_file: str):
     for canonical in gene_exons:
         for tid in gene_exons[canonical]:
             gene_exons[canonical][tid].sort(key=lambda x: x[0])
+
+    # 将 start_codon / stop_codon 并入 CDS 链：无论 GTF 来源如何（Ensembl/GENCODE/
+    # UCSC 将终止密码子单独注释且不包含在 CDS 内，NCBI 已包含——并集幂等），
+    # 保证每条编码转录本的 CDS 都完整包含起始与终止密码子。
+    codon_merged = 0
+    for tid, codon_list in codons_by_tid.items():
+        canonical = tid_canonical.get(tid)
+        cds_list = gene_idx.get(canonical, {}).get(tid) if canonical else None
+        if not cds_list:
+            continue
+        exon_list = gene_exons.get(canonical, {}).get(tid, [])
+        gene_idx[canonical][tid] = _union_codons_into_cds(cds_list, codon_list, exon_list)
+        codon_merged += 1
+    if codon_merged:
+        logger.debug(f"Merged start/stop codons into CDS for {codon_merged:,} transcripts")
+
+    # CDS 长度改由并集后的链重新计算（同时消除重叠 CDS 段的重复计数）
+    tx_cds_len = {}
+    for canonical in gene_idx:
+        for tid, segs in gene_idx[canonical].items():
+            tx_cds_len[tid] = sum(e - s for s, e, _ in segs)
 
     logger.debug("Identifying the longest transcript per gene ...")
     longest_tx_per_gene = {}
@@ -228,7 +305,7 @@ def build_gtf_index(gtf_file: str):
     for gene, transcripts in gene_exons.items():
         gene_exons_dict[gene] = dict(transcripts)
 
-    return gene_idx_dict, gene_exons_dict, tid_strand, alias_map, longest_tx_per_gene, tid_biotype
+    return gene_idx_dict, gene_exons_dict, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr
 
 
 def parse_gtf_attrs(attr_string: str) -> dict:

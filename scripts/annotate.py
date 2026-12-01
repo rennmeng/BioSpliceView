@@ -29,7 +29,7 @@ from .events import (
 from .genbank_output import generate_exon_gb, generate_tran_gb
 from .gtf_index import build_gtf_index, build_gtf_index_with_cache
 from .matching import anchor_ref_transcript
-from .nmd import _get_start_codon_position, absolute_nmd_status, judge_nmd_status
+from .nmd import _get_start_codon_position, absolute_nmd_status, judge_nmd_status, stops_differ
 from .sequences import (
     _compute_trimmed_diff,
     _starts_with_atg,
@@ -89,19 +89,33 @@ def _build_all_significant_row(df_filt, annot_df, etype, global_counter_start=0)
     return result, ids
 
 
+def _event_gene_symbol(row) -> str:
+    """First usable gene identifier from the rMATS row (GeneID, then geneSymbol).
+    Treats NaN/None/'nan' as missing instead of letting str(nan) leak through."""
+    for col in ('GeneID', 'geneSymbol'):
+        v = row.get(col)
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            continue
+        s = str(v).strip()
+        if s and s.lower() not in ('nan', 'none'):
+            return s
+    return ''
+
+
 def process_event(row, etype, genome, gene_idx, gene_exons, tid_strand, alias_map,
-                  longest_tx_per_gene, tid_biotype=None, gb_output_dir=None, event_id="", job_id=None):
+                  longest_tx_per_gene, tid_biotype=None, gb_output_dir=None, event_id="", job_id=None,
+                  gene_chr=None):
     res = {col: '' for col in ANNOTATION_COLUMNS}
     try:
         chrom = row['chr']
-        gene_id = str(row.get('GeneID', row.get('geneSymbol', ''))).strip()
+        gene_id = _event_gene_symbol(row)
         if not gene_id:
             res['Match_Status'] = "UNANCHORED(ERROR: No GeneID/Symbol)"
             return res
 
         ref_tid, ref_cds_raw, exon_bounds, strand, diag_msg = anchor_ref_transcript(
             row, etype, gene_id, gene_idx, gene_exons, tid_strand, alias_map,
-            longest_tx_per_gene, tid_biotype)
+            longest_tx_per_gene, tid_biotype, gene_chr=gene_chr)
 
         if not ref_tid or not exon_bounds:
             res['Match_Status'] = diag_msg or "UNANCHORED(UNKNOWN_MATCH_FAILURE)"
@@ -111,7 +125,11 @@ def process_event(row, etype, genome, gene_idx, gene_exons, tid_strand, alias_ma
         res['Anchor_Biotype'] = (tid_biotype or {}).get(ref_tid, '')
         res['Match_Status'] = diag_msg
 
-        raw_gene_symbol = str(row.get('geneSymbol', '')).strip()
+        raw_gs = row.get('geneSymbol')
+        raw_gene_symbol = '' if raw_gs is None or (isinstance(raw_gs, float) and pd.isna(raw_gs)) \
+            else str(raw_gs).strip()
+        if raw_gene_symbol.lower() in ('nan', 'none'):
+            raw_gene_symbol = ''
         display_gene_symbol = raw_gene_symbol if raw_gene_symbol else re.sub(r'_\d+$', '', str(gene_id))
         canonical_gene = alias_map.get(display_gene_symbol, display_gene_symbol)
 
@@ -179,6 +197,10 @@ def process_event(row, etype, genome, gene_idx, gene_exons, tid_strand, alias_ma
                 # NMD_Status: whether the EVENT introduces a PTC (paper semantics);
                 # *_Absolute_NMD: each isoform's own stop-codon NMD assessment,
                 # so isoforms already NMD in the annotation are reported as such.
+                # 移码保持事件仅当终止子被事件移动时才算引入 PTC（如 3n 保留内含子
+                # 内的框内终止密码子），故 premature_ptc = frameshift OR 终止子移位。
+                stop_changed = stops_differ(ref_cds_ph_trunc, alt_cds_ph_trunc, strand)
+                ptc_introduced = frameshift or stop_changed
                 res['NMD_Status'] = judge_nmd_status(
                     ref_prot_trunc,
                     alt_prot_trunc,
@@ -186,13 +208,14 @@ def process_event(row, etype, genome, gene_idx, gene_exons, tid_strand, alias_ma
                     alt_cds_ph_trunc,
                     alt_tx_exons,
                     strand,
-                    start_codon_pos
+                    start_codon_pos,
+                    ref_cds_ph_truncated=ref_cds_ph_trunc
                 )
                 res['Ref_Absolute_NMD'] = absolute_nmd_status(
                     ref_prot_trunc, ref_cds_ph_trunc, full_tx_exons, strand, start_codon_pos)
                 res['Alt_Absolute_NMD'] = absolute_nmd_status(
                     alt_prot_trunc, alt_cds_ph_trunc, alt_tx_exons, strand,
-                    start_codon_pos, premature_ptc=frameshift)
+                    start_codon_pos, premature_ptc=ptc_introduced)
 
             if gb_output_dir:
                 gb_ctx = dict(nmd_status=res['NMD_Status'],
@@ -271,9 +294,9 @@ def filter_and_summarize(rmats_dir, output_dir, genome_file, gtf_file,
     genome = Fasta(genome_file, as_raw=True, sequence_always_upper=True)
     logger.info(f"GTF          : {gtf_file}")
     if use_cache:
-        gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype = build_gtf_index_with_cache(gtf_file, cache_dir)
+        gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr = build_gtf_index_with_cache(gtf_file, cache_dir)
     else:
-        gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype = build_gtf_index(gtf_file)
+        gene_idx, gene_exons, tid_strand, alias_map, longest_tx_per_gene, tid_biotype, gene_chr = build_gtf_index(gtf_file)
     gtf_load_time = (datetime.now() - start_time).total_seconds()
     logger.info(f"✓ {len(genome.keys()):,} genome sequences ({len(genome):,} bp) · "
                 f"GTF index ready ({gtf_load_time:.1f}s)")
@@ -341,7 +364,8 @@ def filter_and_summarize(rmats_dir, output_dir, genome_file, gtf_file,
         for idx, (eid, (_, row)) in enumerate(zip(current_ids, df_filt.iterrows())):
             rec = process_event(row, etype, genome, gene_idx, gene_exons, tid_strand,
                                 alias_map, longest_tx_per_gene, tid_biotype,
-                                gb_output_dir, event_id=str(eid), job_id=job_id)
+                                gb_output_dir, event_id=str(eid), job_id=job_id,
+                                gene_chr=gene_chr)
             records.append(rec)
 
             if (idx + 1) % 100 == 0:

@@ -14,6 +14,7 @@ from collections import defaultdict
 
 from .events import _extract_event_regions
 from .nmd import transcript_self_nmd
+from .sequences import normalize_chr
 
 logger = logging.getLogger(__name__)
 
@@ -365,53 +366,75 @@ def _anchor_safety(tid, cds_list, tx_exons, strand, tid_biotype):
     return 0
 
 
-def anchor_ref_transcript(row, etype, gene_sym, gene_idx, gene_exons, tid_strand, alias_map,
-                          longest_tx_per_gene, tid_biotype=None):
-    """Anchor the event's reference transcript in the annotation.
+def _biotype_tag(tid, tid_biotype):
+    """";biotype=<annotated type>" for NON_CODING_RNA statuses — shows that the
+    non-coding call comes from the annotation itself (no CDS lines), not from
+    a guess by this tool."""
+    bt = (tid_biotype or {}).get(tid, '')
+    return f";biotype={bt}" if bt else ""
 
-    Candidates within the same match level are preferred in the order:
-    (a) not NMD-annotated and not self-NMD, (b) not NMD-annotated but self-NMD,
-    (c) NMD-annotated (kept only as a fallback and flagged in the status).
-    Within each tier the longest total CDS wins, as before.
 
-    Returns (transcript_id, cds_segments, exon_segments, strand, status_message).
+def _event_span(anchors, diff_regions):
+    """Genomic (min, max) span over all event regions, or None when empty."""
+    pts = [v for region in list(anchors) + list(diff_regions) for v in region]
+    return (min(pts), max(pts)) if pts else None
+
+
+def _gene_overlap_bp(gene, gene_exons, ev_lo, ev_hi):
+    """Largest overlap (bp) between the event span and any transcript's span of the gene."""
+    best = 0
+    for exons in gene_exons.get(gene, {}).values():
+        if not exons:
+            continue
+        gs = min(x[0] for x in exons)
+        ge = max(x[1] for x in exons)
+        best = max(best, min(ge, ev_hi) - max(gs, ev_lo))
+    return best
+
+
+def _fallback_gene_candidates(sym, row, anchors, diff_regions, gene_idx, gene_exons, gene_chr):
+    """Ordered candidate genes for symbols absent from the index.
+
+    Hybrid/readthrough symbols such as ABHD14A-ACY1 embed the names of the
+    genes they span, so a bare substring scan false-positives (any shorter
+    embedded name, on any chromosome) and is dict-order dependent. Candidates
+    are ranked by actual genomic overlap with the event on the event's
+    chromosome; non-overlapping substring matches only serve as a last resort,
+    ranked by name length so the outcome stays deterministic."""
+    span = _event_span(anchors, diff_regions)
+    chr_q = normalize_chr(str(row.get('chr', ''))) if row.get('chr') else ''
+    # scan coding genes first, then exon-only (non-coding) genes, both in
+    # first-seen order; the sort key below re-ranks them deterministically
+    gene_pool = list(gene_idx.keys()) + [g for g in gene_exons.keys() if g not in gene_idx]
+    scored = []
+    for rank, g in enumerate(gene_pool):
+        if not (sym in g or g in sym):
+            continue
+        ov = _gene_overlap_bp(g, gene_exons, *span) if span else 0
+        if not chr_q or not gene_chr:
+            same_chr = True  # no usable chromosome info: don't filter
+        else:
+            same_chr = normalize_chr(gene_chr.get(g, '')) == chr_q
+        if same_chr and ov > 0:
+            cls = 0  # overlapping the event on the event's chromosome
+        elif same_chr:
+            cls = 1  # right chromosome, no overlap
+        else:
+            cls = 2  # substring-only match elsewhere
+        coding = 0 if g in gene_idx else 1
+        scored.append(((cls, coding, -ov, -len(g), rank), g))
+    scored.sort(key=lambda x: x[0])
+    return [g for _, g in scored]
+
+
+def _evaluate_gene(canonical, candidates, gene_exons, anchors, diff_regions, etype, row,
+                   tid_strand, tid_biotype):
+    """Best coding and non-coding anchor among one gene's transcripts.
+
+    Returns (coding_best, noncoding_best):
+      coding_best    = (level_code, safety_tier, cds_len, tid, cds, exons, detail) or None
+      noncoding_best = (level_code, tid, exons, detail) or None
     """
-    sym = str(gene_sym).strip()
-    canonical = alias_map.get(sym, sym)
-    candidates = gene_idx.get(canonical, {})
-
-    if not candidates:
-        for alias, canon in alias_map.items():
-            if alias == sym or alias == canonical:
-                candidates = gene_idx.get(canon, {})
-                if candidates:
-                    canonical = canon
-                    break
-
-    if not candidates:
-        for g in gene_idx.keys():
-            if sym in g or g in sym:
-                candidates = gene_idx.get(g, {})
-                if candidates:
-                    canonical = g
-                    logger.debug(f"Found gene by partial match: {sym} -> {canonical}")
-                    break
-
-    if not candidates:
-        has_exon = canonical in gene_exons and len(gene_exons[canonical]) > 0
-        if has_exon:
-            for tid, exons in gene_exons[canonical].items():
-                if exons:
-                    return tid, [], exons, '+', f"NON_CODING_RNA(gene={canonical})"
-        return None, [], [], '+', f"UNANCHORED(GENE_NOT_FOUND;symbol={sym};canonical={canonical})"
-
-    try:
-        anchors, diff_regions = _extract_event_regions(row, etype)
-    except KeyError as e:
-        return None, [], [], '+', f"UNANCHORED(MISSING_COLUMN;{e})"
-    if not anchors and not diff_regions:
-        return None, [], [], '+', "UNANCHORED(NO_EVENT_REGIONS_PARSED)"
-
     buckets = defaultdict(list)
     noncoding_buckets = defaultdict(list)
 
@@ -430,36 +453,126 @@ def anchor_ref_transcript(row, etype, gene_sym, gene_idx, gene_exons, tid_strand
         else:
             noncoding_buckets[level_code].append(entry)
 
+    coding_best = None
     for lv in [3, 2, 1]:
-        if buckets[lv]:
-            scored = [
-                (_anchor_safety(tid, cds, exons, tid_strand.get(tid, '+'), tid_biotype), entry)
-                for entry in buckets[lv]
-                for tid, cds, exons, detail in [entry]
-            ]
-            best_tier = min(t for t, _ in scored)
-            pool = [entry for t, entry in scored if t == best_tier]
-            best = max(pool, key=lambda x: sum(e - s for s, e, _ in x[1]))
-            tid, cds, exons, detail = best
-            if lv == 3:
-                status = "FULL"
-            elif lv == 2:
-                status = f"PARTIAL({detail})"
-            else:
-                status = f"ANCHOR_ONLY({detail})"
-            if best_tier == 1:
-                status += ";ANCHOR_SELF_NMD"
-            elif best_tier == 2:
-                status += ";ANCHOR_NMD_BIOTYPE"
-            return tid, cds, exons, tid_strand.get(tid, '+'), status
+        if not buckets[lv]:
+            continue
+        scored = [
+            (_anchor_safety(tid, cds, exons, tid_strand.get(tid, '+'), tid_biotype), (tid, cds, exons, detail))
+            for tid, cds, exons, detail in buckets[lv]
+        ]
+        best_tier = min(t for t, _ in scored)
+        pool = [entry for t, entry in scored if t == best_tier]
+        tid, cds, exons, detail = max(pool, key=lambda x: sum(e - s for s, e, _ in x[1]))
+        coding_best = (lv, best_tier, sum(e - s for s, e, _ in cds), tid, cds, exons, detail)
+        break
 
+    noncoding_best = None
     for lv in [3, 2, 1]:
         if noncoding_buckets[lv]:
-            entries = noncoding_buckets[lv]
-            tid = entries[0][0]
-            tx_exons = gene_exons.get(canonical, {}).get(tid, [])
-            detail = entries[0][1] if len(entries[0]) > 1 else ""
-            lv_label = {3: "NON_CODING_FULL", 2: "NON_CODING_PARTIAL", 1: "NON_CODING_ANCHOR"}[lv]
-            return tid, [], tx_exons, tid_strand.get(tid, '+'), f"{lv_label}({detail})"
+            tid, detail = noncoding_buckets[lv][0]
+            noncoding_best = (lv, tid, gene_exons.get(canonical, {}).get(tid, []), detail)
+            break
+    return coding_best, noncoding_best
 
-    return None, [], [], '+', f"UNANCHORED(PRECISE_MATCH_FAIL;gene={canonical};n_tx={len(candidates)})"
+
+def anchor_ref_transcript(row, etype, gene_sym, gene_idx, gene_exons, tid_strand, alias_map,
+                          longest_tx_per_gene, tid_biotype=None, gene_chr=None):
+    """Anchor the event's reference transcript in the annotation.
+
+    Gene resolution order: exact symbol/alias; then — only when absent from
+    the annotation — a coordinate-aware fallback over substring-matching gene
+    names, ranked by genomic overlap with the event (needed for hybrid
+    symbols like ABHD14A-ACY1, whose parents ABHD14A/ACY1 are the only usable
+    anchors when the readthrough gene itself is missing). A fallback anchor is
+    flagged as ";GENE_FALLBACK(<gene>)" in the status.
+
+    Candidates within the same match level are preferred in the order:
+    (a) not NMD-annotated and not self-NMD, (b) not NMD-annotated but self-NMD,
+    (c) NMD-annotated (kept only as a fallback and flagged in the status).
+    Within each tier the longest total CDS wins, as before.
+
+    Returns (transcript_id, cds_segments, exon_segments, strand, status_message).
+    """
+    sym = str(gene_sym).strip()
+
+    try:
+        anchors, diff_regions = _extract_event_regions(row, etype)
+    except KeyError as e:
+        return None, [], [], '+', f"UNANCHORED(MISSING_COLUMN;{e})"
+    if not anchors and not diff_regions:
+        return None, [], [], '+', "UNANCHORED(NO_EVENT_REGIONS_PARSED)"
+
+    canonical = alias_map.get(sym, sym)
+    fallback = False
+    if gene_idx.get(canonical):
+        gene_order = [canonical]
+    elif canonical in gene_exons and any(gene_exons[canonical].values()):
+        # gene known only as exons (no CDS anywhere) -> non-coding per annotation
+        tid = next(tid for tid, exons in gene_exons[canonical].items() if exons)
+        strand = tid_strand.get(tid, '+')
+        return tid, [], gene_exons[canonical][tid], strand, \
+            f"NON_CODING_RNA(gene={canonical}){_biotype_tag(tid, tid_biotype)}"
+    else:
+        gene_order = _fallback_gene_candidates(sym, row, anchors, diff_regions,
+                                               gene_idx, gene_exons, gene_chr)
+        fallback = bool(gene_order)
+        if gene_order:
+            canonical = gene_order[0]
+            logger.info(f"Gene '{sym}' not in annotation; candidate genes by event overlap: "
+                        f"{', '.join(gene_order[:3])}")
+        else:
+            return None, [], [], '+', f"UNANCHORED(GENE_NOT_FOUND;symbol={sym};canonical={canonical})"
+
+    best_coding = None
+    best_noncoding = None
+    noncoding_gene_only = None
+    for g in gene_order:
+        cands = gene_idx.get(g, {})
+        if cands:
+            coding, noncoding = _evaluate_gene(g, cands, gene_exons, anchors, diff_regions,
+                                               etype, row, tid_strand, tid_biotype)
+            if coding and (best_coding is None or
+                           (coding[0], -coding[1], coding[2]) >
+                           (best_coding[0], -best_coding[1], best_coding[2])):
+                best_coding = coding
+            if noncoding and (best_noncoding is None or noncoding[0] > best_noncoding[0]):
+                best_noncoding = noncoding
+        elif noncoding_gene_only is None and g in gene_exons:
+            for tid, exons in gene_exons[g].items():
+                if exons:
+                    noncoding_gene_only = (g, tid, exons)
+                    break
+
+    tag = f";GENE_FALLBACK({canonical})" if fallback else ""
+
+    if best_coding:
+        lv, best_tier, _, tid, cds, exons, detail = best_coding
+        if lv == 3:
+            status = "FULL"
+        elif lv == 2:
+            status = f"PARTIAL({detail})"
+        else:
+            status = f"ANCHOR_ONLY({detail})"
+        if best_tier == 1:
+            status += ";ANCHOR_SELF_NMD"
+        elif best_tier == 2:
+            status += ";ANCHOR_NMD_BIOTYPE"
+        return tid, cds, exons, tid_strand.get(tid, '+'), status + tag
+
+    if best_noncoding:
+        lv, tid, tx_exons, detail = best_noncoding
+        lv_label = {3: "NON_CODING_FULL", 2: "NON_CODING_PARTIAL", 1: "NON_CODING_ANCHOR"}[lv]
+        return tid, [], tx_exons, tid_strand.get(tid, '+'), \
+            f"{lv_label}({detail}){_biotype_tag(tid, tid_biotype)}{tag}"
+
+    if noncoding_gene_only:
+        g, tid, exons = noncoding_gene_only
+        return tid, [], exons, tid_strand.get(tid, '+'), \
+            f"NON_CODING_RNA(gene={g}){_biotype_tag(tid, tid_biotype)}{tag}"
+
+    if fallback:
+        tried = ', '.join(gene_order[:3])
+        return None, [], [], '+', f"UNANCHORED(PRECISE_MATCH_FAIL;symbol={sym};tried={tried})"
+
+    return None, [], [], '+', f"UNANCHORED(PRECISE_MATCH_FAIL;gene={canonical};n_tx={len(gene_idx.get(canonical, {}))})"

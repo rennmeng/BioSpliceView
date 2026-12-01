@@ -24,7 +24,7 @@ import warnings
 # partial codon is intentionally kept - so the warning is silenced here.
 warnings.filterwarnings("ignore", message=".*Partial codon.*")
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 from .annotate import filter_and_summarize, process_event  # noqa: F401
 

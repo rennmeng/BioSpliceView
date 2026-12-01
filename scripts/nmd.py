@@ -148,16 +148,37 @@ def absolute_nmd_status(prot, cds_ph_truncated, full_tx_exons, strand,
     return "Normal"
 
 
+def stops_differ(ref_cds_ph_trunc, alt_cds_ph_trunc, strand):
+    """Whether two truncated CDS chains terminate at different genomic stop
+    codons. Frame-preserving events only change termination when they MOVE the
+    stop — e.g. an in-frame stop codon inside a retained intron (RI), or one
+    created at a novel splice junction (SE/MXE/A5SS/A3SS)."""
+    ref_key = _stop_key(ref_cds_ph_trunc, strand) if ref_cds_ph_trunc else None
+    alt_key = _stop_key(alt_cds_ph_trunc, strand) if alt_cds_ph_trunc else None
+    return ref_key is not None and alt_key is not None and ref_key != alt_key
+
+
 def judge_nmd_status(wt_prot, alt_prot, is_frameshift,
-                     alt_cds_ph_truncated, full_tx_exons, strand, start_codon_pos=None):
+                     alt_cds_ph_truncated, full_tx_exons, strand, start_codon_pos=None,
+                     ref_cds_ph_truncated=None):
     """NMD consequence of the EVENT: whether the alternative isoform's ORF
     acquires a premature termination codon relative to the reference.
-    Frame-preserving events -> Express; otherwise the alt isoform's premature
-    stop codon is classified (NMD_Target / NMDER1-3)."""
+    Frameshift events — and frame-preserving events that MOVE the stop codon
+    (e.g. an in-frame stop inside a 3n retained intron) — are classified
+    (NMD_Target / NMDER1-3); other frame-preserving events -> Express."""
     if not wt_prot or not alt_prot:
         return "NO_PROTEIN"
 
     if not is_frameshift:
+        # 移码保持：仅当 Alt 终止于与 Ref 不同的基因组位置时，才算事件引入了
+        # 新终止子（典型：3n 保留内含子内的框内终止密码子）。终止位置相同 → Express。
+        if ref_cds_ph_truncated is not None and \
+                stops_differ(ref_cds_ph_truncated, alt_cds_ph_truncated, strand):
+            cls = absolute_nmd_status(alt_prot, alt_cds_ph_truncated, full_tx_exons,
+                                      strand, start_codon_pos, premature_ptc=True)
+            if cls == "UNMAPPED":
+                return "NMD_Target"
+            return cls
         return "Express"
 
     cls = absolute_nmd_status(alt_prot, alt_cds_ph_truncated, full_tx_exons,

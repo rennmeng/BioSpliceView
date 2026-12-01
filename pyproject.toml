@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "BioSpliceView"
-version = "1.1.0"
+version = "1.1.1"
 description = "Annotate rMATS alternative splicing events: isoform CDS/protein reconstruction, frameshift detection, NMD classification and GenBank export"
 readme = "README.md"
 requires-python = ">=3.8"
